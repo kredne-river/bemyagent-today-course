@@ -1,0 +1,12 @@
+name = "today-course-board"
+main = "src/worker.ts"
+compatibility_date = "2026-12-01"
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+run_worker_first = true
+
+[[kv_namespaces]]
+binding = "COURSE_PLANS_KV"
+id = "eb8ce1ad2e9f40f6a1d4e39df28a1015"
