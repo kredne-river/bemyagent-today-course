@@ -670,7 +670,10 @@
       },
         h("span", { class: "tab-top" },
           h("span", { class: "tab-id", text: courseLabel(course) }),
-          isTop ? h("span", { class: "tab-badge", text: "1순위 추천" }) : null
+          isTop ? h("span", { class: "tab-badge" },
+            h("span", { class: "tab-badge-full", text: "1순위 추천" }),
+            h("span", { class: "tab-badge-short", text: "추천" })
+          ) : null
         ),
         h("span", { class: "tab-axis", text: [text(course.axis_label), text(course.district_name)].filter(Boolean).join(" · ") }),
         h("span", { class: "tab-time", text: timeRange(course.start_time, course.end_time) }),

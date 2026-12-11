@@ -2086,6 +2086,119 @@ button {
   gap: 8px;
 }
 
+.tab-badge-short {
+  display: none;
+}
+
+@media (max-width: 959px) {
+  .switcher-inner {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+  }
+
+  .tab-list {
+    flex: none;
+    width: 100%;
+    display: grid;
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0, 1fr);
+    gap: 6px;
+    overflow-x: visible;
+    scroll-snap-type: none;
+  }
+
+  .course-tab {
+    min-width: 0;
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .tab-top {
+    min-width: 0;
+  }
+
+  .tab-cost {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .tab-id {
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .tab-badge {
+    flex: 0 0 auto;
+  }
+
+  .map-toggle {
+    width: 100%;
+    height: 34px;
+    flex-direction: row;
+    gap: 6px;
+    padding: 0 12px;
+    font-size: 12.5px;
+  }
+
+  .map-toggle-icon {
+    font-size: 15px;
+  }
+}
+
+@media (max-width: 639px) {
+  .course-tab {
+    padding: 8px 8px;
+    gap: 2px;
+  }
+
+  .tab-top {
+    gap: 4px;
+  }
+
+  .tab-id {
+    font-size: 15px;
+  }
+
+  .relaxed-tab .tab-id {
+    font-size: 13.5px;
+  }
+
+  .tab-badge {
+    font-size: 10.5px;
+    padding: 1px 6px;
+    letter-spacing: 0;
+  }
+
+  .tab-badge-full {
+    display: none;
+  }
+
+  .tab-badge-short {
+    display: inline;
+  }
+
+  .tab-axis {
+    font-size: 11.5px;
+  }
+
+  .tab-cost {
+    font-size: 11.5px;
+  }
+
+  .tab-cost > span {
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .tab-time,
+  .tab-cost-sub {
+    display: none;
+  }
+}
+
 @media (min-width: 560px) {
   .action-bar {
     grid-template-columns: 1fr 1fr;
