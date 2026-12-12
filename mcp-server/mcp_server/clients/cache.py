@@ -22,9 +22,11 @@ class TTLCache:
         cache_key = (provider, *key)
         with self._lock:
             now = time.monotonic()
-            self._values = {item: value for item, value in self._values.items() if value[0] > now}
-            if cache_key in self._values:
-                return copy.deepcopy(self._values[cache_key][1])
+            entry = self._values.get(cache_key)
+            if entry is not None:
+                if entry[0] > now:
+                    return copy.deepcopy(entry[1])
+                del self._values[cache_key]
             owner = cache_key not in self._pending
             if owner:
                 self._pending[cache_key] = Future()
@@ -34,9 +36,12 @@ class TTLCache:
         try:
             result = await fetch()
             with self._lock:
+                now = time.monotonic()
+                if len(self._values) >= self.max_entries:
+                    self._values = {key: entry for key, entry in self._values.items() if entry[0] > now}
                 if len(self._values) >= self.max_entries:
                     self._values.pop(next(iter(self._values)))
-                self._values[cache_key] = (time.monotonic() + self.ttl_seconds, copy.deepcopy(result))
+                self._values[cache_key] = (now + self.ttl_seconds, copy.deepcopy(result))
             pending.set_result(copy.deepcopy(result))
             return result
         except BaseException as error:
@@ -47,4 +52,4 @@ class TTLCache:
                 self._pending.pop(cache_key, None)
 
 
-PUBLIC_CACHE = TTLCache()
+PUBLIC_CACHE = TTLCache(max_entries=2048)

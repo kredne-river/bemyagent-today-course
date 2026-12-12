@@ -2,11 +2,8 @@ import re
 from datetime import datetime
 from urllib.parse import urlparse
 
-import httpx
-
-from mcp_server.config import Settings
 from mcp_server.domain.constraints import estimate_walk, excluded, violations
-from mcp_server.domain.districts import resolve_district
+from mcp_server.domain.districts import resolve_district_dynamic
 from mcp_server.domain.planner import Services, _plan, edit_template, fetch_district, map_plan_b, new_identity, place_from_stop, preference_score, replacement_valid, verify_course
 from mcp_server.domain.weather_sun import KST
 from mcp_server.models import Course, CoursePlan, DiffSummary, OutingRequest
@@ -41,6 +38,7 @@ async def _revise(services: Services, course_code: str, mode: str, target_course
     original = await services.store.get(course_code)
     request_values = original.request.model_dump()
     previous = next((course for course in original.courses if course.course_id == (target_course_id or original.top_pick.course_id)), None)
+    original_course = previous or next(iter(original.courses or original.relaxed_alternatives), None)
     supplied = {key: value for key, value in changes.items() if value is not None}
     allowed = {"duration_hours", "start_time", "end_time_limit", "budget_amount", "budget_scope", "budget_is_hard_cap", "preferences", "exclusions"}
     if set(supplied) - allowed:
@@ -54,13 +52,13 @@ async def _revise(services: Services, course_code: str, mode: str, target_course
             raise ValueError("서프라이즈 재추천은 동일 외출 조건에서 수행합니다. 조건 변경은 modify_request로 요청해 주세요.")
         request_values["variant"] += 1
         excluded_ids = {stop.place_id for course in [*original.courses, *original.relaxed_alternatives] for stop in course.stops}
-        updated = await _plan(services, request_values, now, exclude_ids=excluded_ids, persist=False)
+        updated = await _plan(services, request_values, now, exclude_ids=excluded_ids, persist=False, original_course=original_course)
         summary = "변형 인덱스를 높여 기존 스팟과 겹치지 않는 다른 조합을 설계했습니다."
     elif mode == "modify_request":
         if not merged:
             raise ValueError("바꿀 외출 조건을 duration_hours, preferences 등의 구조화된 항목으로 함께 보내 주세요.")
         request_values.update(merged)
-        updated = await _plan(services, request_values, now, persist=False)
+        updated = await _plan(services, request_values, now, persist=False, original_course=original_course)
         summary = "기존 확정 외출 조건에서 요청한 항목을 갱신해 새 코스 제안 세트를 설계했습니다."
     else:
         if target_course_id not in {"A", "B", "C"} or target_stop_index is None:
@@ -72,7 +70,7 @@ async def _revise(services: Services, course_code: str, mode: str, target_course
             raise ValueError("시간·예산·선호 변경은 modify_request로 요청해 주세요.")
         request_values.update(merged)
         request = OutingRequest.model_validate(request_values)
-        district = resolve_district(previous.district_name)
+        district = await resolve_district_dynamic(previous.district_name, services.tour, previous)
         pool, weather = await fetch_district(services, district, request, now)
         used = {stop.place_id for stop in previous.stops}
         target = previous.stops[target_stop_index - 1]
@@ -116,8 +114,6 @@ async def _revise(services: Services, course_code: str, mode: str, target_course
 
 async def revise_outing_async(course_code: str, mode: str = "replace_spot", target_course_id: str | None = None, target_stop_index: int | None = None, reason_or_changes: str = "", *, services: Services | None = None, now: datetime | None = None, **changes) -> CoursePlan:
     now = (now or datetime.now(KST)).astimezone(KST)
-    if services:
-        return await _revise(services, course_code, mode, target_course_id, target_stop_index, reason_or_changes, changes, now)
-    settings = Settings.from_env()
-    async with httpx.AsyncClient(follow_redirects=False) as http:
-        return await _revise(Services.create(http, settings), course_code, mode, target_course_id, target_stop_index, reason_or_changes, changes, now)
+    if services is None:
+        services = Services.shared()
+    return await _revise(services, course_code, mode, target_course_id, target_stop_index, reason_or_changes, changes, now)

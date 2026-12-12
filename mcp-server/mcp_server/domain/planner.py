@@ -13,7 +13,7 @@ from mcp_server.clients.seoul_events import SeoulEventsClient
 from mcp_server.clients.tour_api import TourAPIClient
 from mcp_server.config import Settings
 from mcp_server.domain.constraints import CATEGORY_LABELS, STAY_RANGES, budget_limit, budget_soft_cap, clock, directions, estimate_walk, excluded, fits_hours, haversine, minutes, parse_hours, rhythm_penalty, schedule_restrictions, violations
-from mcp_server.domain.districts import DISTRICTS, District, resolve_district, resolve_origin, select_districts
+from mcp_server.domain.districts import DISTRICTS, District, resolve_district_dynamic, resolve_origin, select_districts
 from mcp_server.domain.weather_sun import KST, sunset_time
 from mcp_server.models import AppliedAssumptions, Course, CoursePlan, Leg, OutingRequest, Place, PlanB, Stop, TopPick, WeatherInfo
 
@@ -28,6 +28,15 @@ class Services:
     walk: KakaoWalkClient
     store: BoardStore
     settings: Settings
+
+    @classmethod
+    def shared(cls) -> "Services":
+        loop = asyncio.get_running_loop()
+        http = getattr(loop, "_outing_http", None)
+        if http is None or http.is_closed:
+            http = httpx.AsyncClient(limits=httpx.Limits(max_keepalive_connections=30, max_connections=60), follow_redirects=False)
+            loop._outing_http = http
+        return cls.create(http, Settings.from_env())
 
     @classmethod
     def create(cls, http: httpx.AsyncClient, settings: Settings) -> "Services":
@@ -351,7 +360,7 @@ async def fetch_district(services: Services, district: District, request: Outing
     return list(pool.values()), weather
 
 
-async def _plan(services: Services, values: dict, now: datetime, exclude_ids: set[str] | None = None, persist: bool = True) -> CoursePlan:
+async def _plan(services: Services, values: dict, now: datetime, exclude_ids: set[str] | None = None, persist: bool = True, original_course: Course | None = None) -> CoursePlan:
     request, assumptions = normalize_request(values, now)
     if request.delegate_district:
         districts = select_districts(request.companion_type, request.preferences, variant=request.variant)
@@ -369,7 +378,7 @@ async def _plan(services: Services, values: dict, now: datetime, exclude_ids: se
                 ranked.extend(district for district in sorted(DISTRICTS, key=lambda district: (-district.indoor_score, district.name)) if district.region == desired_region and district not in ranked)
             districts = [seed, *[district for district in ranked if district != seed][:2]]
     else:
-        districts = [resolve_district(request.region_or_origin or "")]
+        districts = [await resolve_district_dynamic(request.region_or_origin or "", services.tour, original_course)]
     fetched = await asyncio.gather(*(fetch_district(services, district, request, now) for district in districts))
     if request.delegate_district and any(result[1].status == "severe" for result in fetched):
         pairs = sorted(zip(districts, fetched), key=lambda pair: (-pair[0].indoor_score, pair[0].name))
@@ -437,6 +446,7 @@ async def _plan(services: Services, values: dict, now: datetime, exclude_ids: se
                     break
     soft_cap = budget_soft_cap(request)
     if len(courses) <= 1 and not any(soft_cap is None or course.cost_total_max <= soft_cap for course in relaxed):
+        expanded_by_district = {}
         relaxed_request = request.model_copy(update={"budget_is_hard_cap": False, "budget_amount": None})
         for axis_index, axis in enumerate(AXES):
             if any(course.course_id == axis for course in courses):
@@ -447,9 +457,14 @@ async def _plan(services: Services, values: dict, now: datetime, exclude_ids: se
             candidates = [course for course in candidate_courses(pool, relaxed_request, district, axis, weather, minimum_stops=1) if len(course.stops) == 1]
             relaxation = "스팟 수를 1곳으로 완화"
             if not any(soft_cap is None or course.cost_total_max <= soft_cap for course in candidates) and pool:
-                expanded_pool, _ = await fetch_district(services, district, request, now, radius_m=2400)
-                expanded_pool = [place for place in expanded_pool if place.place_id not in (exclude_ids or set())]
-                expanded_candidates = candidate_courses(expanded_pool, relaxed_request, district, "C", weather, radius_m=2400)
+                if district.name not in expanded_by_district:
+                    expanded_pool, _ = await fetch_district(services, district, request, now, radius_m=2400)
+                    expanded_pool = [place for place in expanded_pool if place.place_id not in (exclude_ids or set())]
+                    expanded_candidates = candidate_courses(expanded_pool, relaxed_request, district, "C", weather, radius_m=2400)
+                    expanded_candidates.sort(key=lambda course: course.cost_total_max)
+                    expanded_by_district[district.name] = expanded_pool, expanded_candidates
+                _, ranked = expanded_by_district[district.name]
+                expanded_candidates = [course.model_copy(deep=True) for course in ranked[:3]]
                 for candidate in expanded_candidates:
                     candidate.course_id = axis
                     candidate.axis_label = AXES[axis]
@@ -506,6 +521,4 @@ async def plan_outing_async(*, services: Services | None = None, now: datetime |
     now = (now or datetime.now(KST)).astimezone(KST)
     if services is not None:
         return await _plan(services, values, now)
-    settings = Settings.from_env()
-    async with httpx.AsyncClient(follow_redirects=False) as http:
-        return await _plan(Services.create(http, settings), values, now)
+    return await _plan(Services.shared(), values, now)

@@ -22,7 +22,7 @@ from mcp_server.clients.seoul_events import SeoulEventsClient
 from mcp_server.clients.tour_api import TourAPIClient
 from mcp_server.config import Settings, load_dotenv
 from mcp_server.domain.constraints import budget_limit, budget_soft_cap, clean_multiline, concise_menu, concise_summary, estimate_walk, fits_hours, minutes, parse_fee, parse_hours, schedule_restrictions, violations
-from mcp_server.domain.districts import DISTRICTS, resolve_district, resolve_origin
+from mcp_server.domain.districts import DISTRICTS, EXTRA_LOCALITIES, ORIGINS, lat_lng_to_kma_grid, resolve_district, resolve_district_dynamic, resolve_origin
 from mcp_server.domain.planner import Services, build_course, candidate_courses, normalize_request, place_from_stop, plan_outing_async, preference_score
 from mcp_server.domain.reviser import revise_outing_async
 from mcp_server.domain.weather_sun import KST, classify_weather, sunset_time
@@ -868,7 +868,7 @@ async def test_shopping_noise_filtered_before_detail_slice_and_concurrency_bound
         places = await client.places(district, "2026-12-12")
         row = {"contentid": "noise", "title": "공공 상점", "cat3": "골프", "mapy": district.lat, "mapx": district.lng}
         assert client._normalize(row, district, 38) is None
-    assert peak == {"list": 2, "detail": 3}
+    assert peak == {"list": 6, "detail": 8}
     assert len([place for place in places if place.category == "shopping"]) == 12
     assert all(not any(word in place.name for word in ("약국", "시티투어밴")) for place in places)
     assert all(not identity.endswith(("_0", "_1")) for identity in enriched)
@@ -1109,3 +1109,148 @@ async def test_seoul_event_sanitizes_multiline_fields():
     assert place.hours_note == "[평일]\n08:00~22:00\n매주 월요일\n브레이크타임\n15:00~17:00"
     assert parse_hours(place.hours_note) == (480, 1320)
     assert place.closed_weekdays == [0] and place.break_intervals == [(900, 1020)]
+
+
+def test_representative_aliases_and_origins_keep_priority():
+    assert len(DISTRICTS) == 12
+    for district in DISTRICTS:
+        for name in (district.name, *district.aliases):
+            assert resolve_district(name) is district
+    for name, coords in ORIGINS.items():
+        assert resolve_origin(name) == coords
+    gu = "강남 강동 강북 강서 관악 광진 구로 금천 노원 도봉 동대문 동작 마포 서대문 서초 성동 성북 송파 양천 영등포 용산 은평 종로 중 중랑".split()
+    cities = "수원 용인 성남 고양 파주 김포 부천 광명 안양 과천 의왕 군포 안산 시흥 화성 오산 평택 안성 이천 여주 광주 하남 구리 남양주 의정부 양주 동두천 포천 연천 가평 양평".split()
+    assert all(EXTRA_LOCALITIES[name + "구"][2] == "seoul" for name in gu)
+    assert all(EXTRA_LOCALITIES[name][2] == "gyeonggi" for name in cities)
+
+
+@pytest.mark.parametrize("name,grid", [("노원", (61, 129)), ("공릉", (61, 128)), ("합정", (59, 126))])
+async def test_local_district_and_station_without_network(name, grid):
+    district = await resolve_district_dynamic(name, None)
+    assert district.name == name and district.region == "seoul"
+    assert (district.nx, district.ny) == grid
+    assert resolve_origin(name + "역") == (district.lat, district.lng)
+    assert resolve_district(name + "역").lat == district.lat
+
+
+def test_kma_projection_reference_points():
+    assert lat_lng_to_kma_grid(38, 126) == (43, 136)
+    assert lat_lng_to_kma_grid(37.5665, 126.978) == (60, 127)
+    assert lat_lng_to_kma_grid(37.2636, 127.0286) == (61, 120)
+
+
+@pytest.mark.parametrize("code,region", [(1, "seoul"), (31, "gyeonggi")])
+async def test_parallel_keyword_resolution(code, region):
+    started = set()
+    ready = asyncio.Event()
+
+    class Tour:
+        async def _items(self, endpoint, *, quiet, keyword, areaCode):
+            assert (endpoint, quiet, keyword) == ("searchKeyword2", True, "새로운 동네")
+            started.add(areaCode)
+            if started == {1, 31}:
+                ready.set()
+            await ready.wait()
+            if areaCode != code:
+                return [{"mapy": 35, "mapx": 127}]
+            return [None, {}, {"mapy": "bad", "mapx": "127"}, {"mapy": 37, "mapx": 128},
+                    {"mapy": "37.4", "mapx": "126.9"}, {"mapy": 37.6, "mapx": 127.1}]
+
+    district = await asyncio.wait_for(resolve_district_dynamic("  새로운   동네 ", Tour()), 1)
+    assert (district.name, district.region) == ("새로운 동네", region)
+    assert (district.lat, district.lng) == pytest.approx((37.5, 127))
+    assert (district.nx, district.ny) == lat_lng_to_kma_grid(37.5, 127)
+
+
+@pytest.mark.parametrize("name", ["부산", "제주", "대구", "대전", "광주광역시", "울산", "인천 중구", "강릉", "속초", "경주", "전주", "여수"])
+async def test_unsupported_district_skips_network(name):
+    with pytest.raises(ValueError, match="서울·경기 지역명을 확인하지 못했습니다"):
+        await resolve_district_dynamic(name, None)
+
+
+async def test_no_valid_keyword_coordinates():
+    tour = AsyncMock()
+    tour._items.return_value = [{"mapy": "NaN", "mapx": 127}, {"mapy": 38.4, "mapx": 127}]
+    with pytest.raises(ValueError, match="서울·경기"):
+        await resolve_district_dynamic("없는동네", tour)
+    assert resolve_district("경기도 광주시").region == "gyeonggi"
+
+
+async def test_cached_places_bypass_occupied_slots(engine):
+    services, _ = engine
+    tour = services.tour
+    plan = await outing(services)
+    tour.list_slots = asyncio.Semaphore(0)
+    tour.detail_slots = asyncio.Semaphore(0)
+    repeated = await asyncio.wait_for(outing(services), 5)
+    assert repeated.courses == plan.courses
+
+
+async def test_expanded_radius_once_across_axes(engine, monkeypatch):
+    from mcp_server.domain import planner
+
+    services, _ = engine
+    original = await outing(services)
+    fetch = AsyncMock(wraps=planner.fetch_district)
+    monkeypatch.setattr(planner, "fetch_district", fetch)
+    expanded = []
+
+    def candidates(pool, request, district, axis, weather, **kwargs):
+        if kwargs.get("radius_m") != 2400:
+            return []
+        expanded.append(district.name)
+        return original.courses.copy()
+
+    monkeypatch.setattr(planner, "candidate_courses", candidates)
+    plan = await outing(services)
+    assert [call.kwargs.get("radius_m", 1600) for call in fetch.await_args_list] == [1600, 2400]
+    assert expanded == ["성수"]
+    assert {course.course_id for course in plan.relaxed_alternatives} == {"A", "B", "C"}
+
+
+async def test_dynamic_revision_uses_saved_stops_when_search_is_empty(engine, monkeypatch):
+    services, _ = engine
+    items = services.tour._items
+    rows = [{"mapy": 37.58, "mapx": 126.95}]
+
+    async def search(endpoint, **params):
+        if endpoint == "searchKeyword2" and "contentTypeId" not in params:
+            return rows if params["areaCode"] == 1 else []
+        return await items(endpoint, **params)
+
+    monkeypatch.setattr(services.tour, "_items", search)
+    original = await outing(services, region_or_origin="무악재")
+    rows.clear()
+    revised = await revise_outing_async(original.course_code, target_course_id="A", target_stop_index=1, services=services, now=NOW)
+    assert revised.courses[0].district_name == "무악재"
+    assert revised.courses[0].stops[0].place_id != original.courses[0].stops[0].place_id
+    assert_valid(revised)
+
+
+def test_shared_http_is_loop_local():
+    async def client():
+        first = Services.shared()
+        second = Services.shared()
+        assert first.tour.http is second.tour.http
+        assert first.tour is not second.tour
+        assert not first.tour.http.follow_redirects
+        return first.tour.http
+
+    first = asyncio.run(client())
+    second = asyncio.run(client())
+    assert first is not second
+    asyncio.run(first.aclose())
+    asyncio.run(second.aclose())
+
+
+async def test_cache_prunes_expired_entries_only_at_capacity():
+    cache = TTLCache(max_entries=2)
+    fetch = AsyncMock(return_value=["fresh"])
+    await cache.get_or_fetch("tour_api", ("live",), fetch)
+    entries = cache._values
+    entries[("tour_api", "expired")] = (0, ["expired"])
+    assert await cache.get_or_fetch("tour_api", ("live",), fetch) == ["fresh"]
+    assert cache._values is entries and len(entries) == 2
+    await cache.get_or_fetch("tour_api", ("new",), fetch)
+    assert set(cache._values) == {("tour_api", "live"), ("tour_api", "new")}
+    assert fetch.await_count == 2

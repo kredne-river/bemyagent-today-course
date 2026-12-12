@@ -22,8 +22,8 @@ class TourAPIClient:
         self.service_key = service_key
         self.cache = cache
         self.warnings: set[str] = set()
-        self.detail_slots = asyncio.Semaphore(3)
-        self.list_slots = asyncio.Semaphore(2)
+        self.detail_slots = asyncio.Semaphore(8)
+        self.list_slots = asyncio.Semaphore(6)
 
     async def _items(self, endpoint: str, *, quiet: bool = False, **params) -> list[dict]:
         if not self.service_key:
@@ -31,21 +31,23 @@ class TourAPIClient:
                 self.warnings.add("한국관광공사 TourAPI 인증 정보가 없어 장소를 조회하지 못했습니다.")
             return []
         async def fetch():
-            for attempt in range(2):
-                try:
-                    response = await self.http.get(f"{BASE_URL}/{endpoint}", params={
-                        "serviceKey": unquote(self.service_key), "MobileOS": "ETC", "MobileApp": "TodayOuting",
-                        "_type": "json", "numOfRows": 80, "pageNo": 1, **params,
-                    }, timeout=5 if endpoint == "detailCommon2" else 4 if endpoint == "detailIntro2" else 8)
-                    response.raise_for_status()
-                    data = response.json()["response"]
-                    if str(data.get("header", {}).get("resultCode", "0000")) not in {"0000", "00"}:
-                        raise ValueError("공공 API 조회 실패")
-                    break
-                except (httpx.HTTPError, ValueError):
-                    if attempt:
-                        raise
-                    await asyncio.sleep(0.25)
+            slots = self.list_slots if endpoint in {"locationBasedList2", "searchKeyword2"} else self.detail_slots
+            async with slots:
+                for attempt in range(2):
+                    try:
+                        response = await self.http.get(f"{BASE_URL}/{endpoint}", params={
+                            "serviceKey": unquote(self.service_key), "MobileOS": "ETC", "MobileApp": "TodayOuting",
+                            "_type": "json", "numOfRows": 80, "pageNo": 1, **params,
+                        }, timeout=5 if endpoint == "detailCommon2" else 4 if endpoint == "detailIntro2" else 8)
+                        response.raise_for_status()
+                        data = response.json()["response"]
+                        if str(data.get("header", {}).get("resultCode", "0000")) not in {"0000", "00"}:
+                            raise ValueError("공공 API 조회 실패")
+                        break
+                    except (httpx.HTTPError, ValueError):
+                        if attempt:
+                            raise
+                        await asyncio.sleep(0.25)
             items = data.get("body", {}).get("items") or {}
             result = items.get("item", []) if isinstance(items, dict) else []
             return [result] if isinstance(result, dict) else result
@@ -121,15 +123,13 @@ class TourAPIClient:
 
     async def places(self, district: District, target_date: str, radius_m: int = 1600) -> list[Place]:
         async def fetch_type(content_type):
-            async with self.list_slots:
-                batch = await self._items("locationBasedList2", numOfRows=100, mapX=district.lng, mapY=district.lat, radius=radius_m, contentTypeId=content_type, arrange="E")
+            batch = await self._items("locationBasedList2", numOfRows=100, mapX=district.lng, mapY=district.lat, radius=radius_m, contentTypeId=content_type, arrange="E")
             def candidates(rows):
                 return {place.place_id: (item, place) for item in rows if isinstance(item, dict)
                         and (place := self._normalize(item, district, content_type, radius_m, require_event_dates=False))}
             unique = candidates(batch)
             if not unique:
-                async with self.list_slots:
-                    fallback = await self._items("searchKeyword2", keyword=district.name.split("·")[0], contentTypeId=content_type, areaCode=1 if district.region == "seoul" else 31)
+                fallback = await self._items("searchKeyword2", keyword=district.name.split("·")[0], contentTypeId=content_type, areaCode=1 if district.region == "seoul" else 31)
                 unique = candidates(fallback)
             ranked = sorted(unique.values(), key=lambda pair: (haversine(district.lat, district.lng, pair[1].lat, pair[1].lng), pair[1].place_id))
             if content_type == 39:
@@ -142,8 +142,7 @@ class TourAPIClient:
                 if not item.get("contentid"):
                     return None
                 if content_type == 15 or not any(item.get(key) for key in ("usetime", "opentimefood", "usetimeculture")):
-                    async with self.detail_slots:
-                        details = await self._items("detailIntro2", contentId=item["contentid"], contentTypeId=content_type)
+                    details = await self._items("detailIntro2", contentId=item["contentid"], contentTypeId=content_type)
                     if details and isinstance(details[0], dict):
                         item = {**item, **details[0]}
                 if content_type == 15:
@@ -167,8 +166,7 @@ class TourAPIClient:
             if stop.source == "tour_api" and stop.place_id.startswith("tour_"):
                 selected.setdefault(stop.place_id, []).append(stop)
         async def enrich(place_id, matching):
-            async with self.detail_slots:
-                rows = await self._items("detailCommon2", quiet=True, contentId=place_id.removeprefix("tour_"))
+            rows = await self._items("detailCommon2", quiet=True, contentId=place_id.removeprefix("tour_"))
             full_overview = clean_multiline(rows[0].get("overview")) if rows and isinstance(rows[0], dict) else ""
             overview = concise_summary(full_overview)
             for stop in matching:
