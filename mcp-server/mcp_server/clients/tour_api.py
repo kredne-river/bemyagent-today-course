@@ -122,18 +122,22 @@ class TourAPIClient:
     async def places(self, district: District, target_date: str, radius_m: int = 1600) -> list[Place]:
         async def fetch_type(content_type):
             async with self.list_slots:
-                batch = await self._items("locationBasedList2", mapX=district.lng, mapY=district.lat, radius=radius_m, contentTypeId=content_type, arrange="E")
-            valid = [item for item in batch if isinstance(item, dict) and self._normalize(item, district, content_type, radius_m, require_event_dates=False) is not None]
-            if not valid:
+                batch = await self._items("locationBasedList2", numOfRows=100, mapX=district.lng, mapY=district.lat, radius=radius_m, contentTypeId=content_type, arrange="E")
+            def candidates(rows):
+                return {place.place_id: (item, place) for item in rows if isinstance(item, dict)
+                        and (place := self._normalize(item, district, content_type, radius_m, require_event_dates=False))}
+            unique = candidates(batch)
+            if not unique:
                 async with self.list_slots:
                     fallback = await self._items("searchKeyword2", keyword=district.name.split("·")[0], contentTypeId=content_type, areaCode=1 if district.region == "seoul" else 31)
-                batch = [*batch, *fallback]
-            unique = {str(item.get("contentid")): item for item in batch if isinstance(item, dict) and item.get("contentid") and self._normalize(item, district, content_type, radius_m, require_event_dates=False) is not None}
-            def distance_key(item):
-                place = self._normalize(item, district, content_type, radius_m, require_event_dates=False)
-                distance = haversine(district.lat, district.lng, place.lat, place.lng) if place else float("inf")
-                return distance, str(item.get("contentid", ""))
-            batch = sorted(unique.values(), key=distance_key)[:16 if content_type == 39 else 8]
+                unique = candidates(fallback)
+            ranked = sorted(unique.values(), key=lambda pair: (haversine(district.lat, district.lng, pair[1].lat, pair[1].lng), pair[1].place_id))
+            if content_type == 39:
+                cafes = [item for item, place in ranked if place.category == "cafe"]
+                restaurants = [item for item, place in ranked if place.category == "restaurant"]
+                batch = (cafes[:11] + restaurants[:11] + cafes[11:] + restaurants[11:])[:22]
+            else:
+                batch = [item for item, place in ranked[:12]]
             async def enrich(item):
                 if not item.get("contentid"):
                     return None

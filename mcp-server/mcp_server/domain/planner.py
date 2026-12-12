@@ -83,9 +83,17 @@ def normalize_request(values: dict, now: datetime) -> tuple[OutingRequest, Appli
 
 def preference_score(place: Place, preferences: list[str]) -> int:
     text = " ".join((place.name, CATEGORY_LABELS[place.category], *place.tags))
-    aliases = {"밥": "식당", "식사": "식당", "저녁": "식당", "점심": "식당", "2차": "카페", "놀": "체험", "공원": "산책"}
+    aliases = {"맛집": "식당", "밥": "식당", "식사": "식당", "저녁": "식당", "점심": "식당", "2차": "카페", "놀": "체험", "공원": "산책"}
     shopping_penalty = int(place.category == "shopping" and not any(word in pref for pref in preferences for word in ("쇼핑", "소품", "편집샵", "플래그십", "스토어", "백화점", "팝업")))
-    return -shopping_penalty + sum(1 for pref in preferences if pref in text or aliases.get(pref, pref) in text or any(tag in pref and tag in text for tag in ("전시", "카페", "산책", "체험", "식당", "쇼핑")) or ("실내" in pref and place.indoor))
+
+    def matches(pref):
+        if aliases.get(pref, pref) == "카페":
+            return place.category == "cafe"
+        return (pref in text or aliases.get(pref, pref) in text
+                or any(tag in pref and tag in text for tag in ("전시", "카페", "산책", "체험", "식당", "쇼핑"))
+                or ("실내" in pref and place.indoor))
+
+    return 5 * sum(matches(pref) for pref in preferences) - shopping_penalty
 
 
 def place_from_stop(stop: Stop) -> Place:
@@ -174,27 +182,54 @@ def build_course(places: list[Place], request: OutingRequest, district: District
     return None
 
 
-def course_key(course: Course, request: OutingRequest, axis: str, weather: WeatherInfo, sunset: str) -> tuple:
-    coverage = sum(any(preference_score(place_from_stop(stop), [pref]) > 0 for stop in course.stops) for pref in request.preferences)
-    rhythm = sum(rhythm_penalty(stop.category, minutes(stop.start_time)) for stop in course.stops)
-    indoor = sum(stop.indoor for stop in course.stops) / len(course.stops)
-    outdoor_day = sum(not stop.indoor and minutes(stop.end_time) <= minutes(sunset) for stop in course.stops)
-    weather_penalty = -indoor * 10 if weather.status == "severe" else -outdoor_day * 2 if weather.status == "pleasant" else 0
-    objective = {"A": (course.total_walk_min_estimate, -coverage, course.cost_total_max), "B": (-coverage, -sum(stop.category in {"exhibition", "activity"} for stop in course.stops), course.total_walk_min_estimate), "C": (course.cost_total_max, course.total_walk_min_estimate, -coverage)}[axis]
-    identity = tuple(stop.place_id for stop in course.stops)
-    rotation = hashlib.sha256(f"{request.variant}:{identity}".encode()).hexdigest() if request.variant else identity
-    dinner_penalty = int("저녁" in request.preferences and not any(stop.category == "restaurant" and 1050 <= minutes(stop.start_time) <= 1230 for stop in course.stops))
-    return (dinner_penalty, *objective, weather_penalty, rhythm, abs(course.total_duration_min - request.duration_hours * 60), rotation)
+COMPANION_AFFINITIES = {
+    "couple": {"cafe": 4, "exhibition": 3, "attraction": 2, "restaurant": 1},
+    "friends": {"restaurant": 4, "activity": 3, "cafe": 2, "exhibition": 1},
+}
 
 
-def candidate_courses(pool: list[Place], request: OutingRequest, district: District, axis: str, weather: WeatherInfo, minimum_stops: int = 2, radius_m: int = 1600) -> list[Course]:
+def candidate_courses(pool: list[Place], request: OutingRequest, district: District, axis: str, weather: WeatherInfo, minimum_stops: int = 2, radius_m: int = 1600, used_place_ids: set[str] | None = None) -> list[Course]:
     limit = 10 if weather.status == "severe" else 15
     sunset = sunset_time(Date.fromisoformat(request.date), district.lat, district.lng)
+    used = used_place_ids or set()
+    affinity = COMPANION_AFFINITIES.get(request.companion_type, COMPANION_AFFINITIES["couple"])
+    scores = {place.place_id: preference_score(place, request.preferences) + affinity.get(place.category, 0) for place in pool}
+    matches = {place.place_id: {pref for pref in request.preferences if preference_score(place, [pref]) > 0} for place in pool}
+    streets = {place.place_id for place in pool if place.category in {"attraction", "activity"} and any(word in place.name for word in ("거리", "길", "특구"))}
+    previous_street = bool(streets & used)
     pool = sorted((place for place in pool if not excluded(place, request.exclusions)), key=lambda place: (
-        -preference_score(place, request.preferences),
+        place.place_id in used, -scores[place.place_id],
         hashlib.sha256(f"{request.variant}:{place.place_id}".encode()).hexdigest() if request.variant else place.place_id,
     ))[:60]
+
+    def rank(path, travel, costs, meal_penalty=0):
+        identity = tuple(place.place_id for place in path)
+        overlap = len(used.intersection(identity))
+        street_penalty = max(0, len(streets.intersection(identity)) + previous_street - 1)
+        coverage = len(set().union(*(matches[key] for key in identity)))
+        score = sum(scores[key] for key in identity) / len(identity)
+        if axis == "A":
+            objective = (travel - 3 * coverage, travel, -score, costs)
+        elif axis == "B":
+            activities = sum(place.category in {"activity", "exhibition"} for place in path)
+            objective = (-coverage, -activities, -score, travel)
+        else:
+            objective = (costs, -coverage, -score, travel)
+        rotation = hashlib.sha256(f"{request.variant}:{identity}".encode()).hexdigest() if request.variant else identity
+        return (overlap, street_penalty, meal_penalty, *objective), rotation
+
+    def course_key(course):
+        objective, rotation = rank(course.stops, course.total_walk_min_estimate, course.cost_total_max)
+        rhythm = sum(rhythm_penalty(stop.category, minutes(stop.start_time)) for stop in course.stops)
+        indoor = sum(stop.indoor for stop in course.stops) / len(course.stops)
+        outdoor_day = sum(not stop.indoor and minutes(stop.end_time) <= minutes(sunset) for stop in course.stops)
+        weather_penalty = -indoor * 10 if weather.status == "severe" else -outdoor_day * 2 if weather.status == "pleasant" else 0
+        dinner_penalty = dinner and not any(stop.category == "restaurant" and 1050 <= minutes(stop.start_time) <= 1230 for stop in course.stops)
+        return (dinner_penalty, objective, weather_penalty, rhythm, abs(course.total_duration_min - request.duration_hours * 60), rotation)
+
     cap = budget_limit(request) if request.budget_is_hard_cap else budget_soft_cap(request)
+    dinner = "저녁" in request.preferences
+    start = minutes(request.start_time)
     paths: list[list[Place]] = [[]]
     results = []
     for depth in range(1, 6):
@@ -215,22 +250,35 @@ def candidate_courses(pool: list[Place], request: OutingRequest, district: Distr
                     if estimate_walk(origin_lat, origin_lng, place.lat, place.lng)[1] > limit:
                         continue
                 expanded.append(proposal)
-        def partial_key(path):
-            travel = sum(leg.walk_min_estimate for leg in route_legs(path, request))
+
+        def score_path(path):
+            legs = route_legs(path, request)
+            travel = sum(leg.walk_min_estimate for leg in legs)
             costs = sum(place.cost_max for place in path)
-            match = sum(preference_score(place, request.preferences) for place in path)
             indoor = sum(place.indoor for place in path)
-            objective = {"A": (travel, -match, costs), "B": (-match, -sum(place.category in {"activity", "exhibition"} for place in path), travel), "C": (costs, travel, -match)}[axis]
-            identity = tuple(place.place_id for place in path)
-            rotation = hashlib.sha256(f"{request.variant}:{identity}".encode()).hexdigest() if request.variant else identity
-            return (-indoor if weather.status == "severe" else 0, *objective, rotation)
-        paths = sorted(expanded, key=partial_key)[:120]
+            meal_penalty = 0
+            if dinner:
+                latest = start
+                for index, place in enumerate(path):
+                    if index or request.is_origin_specific:
+                        latest += legs[index if request.is_origin_specific else index - 1].walk_min_estimate
+                    if place.category == "restaurant":
+                        meal_penalty = 1 if latest < 1050 else -1
+                        break
+                    latest += STAY_RANGES[place.category][1]
+            key = (-indoor if weather.status == "severe" else 0, rank(path, travel, costs, meal_penalty))
+            return key, travel, path
+
+        ranked = sorted(map(score_path, expanded), key=lambda item: item[0])
+        if axis == "C" and len(ranked) > 120:
+            ranked = ranked[:90] + sorted(ranked[90:], key=lambda item: item[1])[:30]
+        paths = [path for _, _, path in ranked[:120]]
         if depth >= minimum_stops:
             for path in paths:
                 course = build_course(path, request, district, axis, weather, minimum_stops=minimum_stops, radius_m=radius_m)
                 if course and abs(course.total_duration_min - request.duration_hours * 60) <= 20:
                     results.append(course)
-    return sorted(results, key=lambda course: course_key(course, request, axis, weather, sunset))
+    return sorted(results, key=course_key)
 
 
 def replacement_valid(course: Course, index: int, replacement: Place, pool: list[Place], request: OutingRequest, district: District, weather: WeatherInfo) -> Course | None:
@@ -334,14 +382,15 @@ async def _plan(services: Services, values: dict, now: datetime, exclude_ids: se
     assumptions.sunset_time_kst = sunset_time(Date.fromisoformat(request.date), districts[0].lat, districts[0].lng)
     courses, relaxed = [], []
     used_combinations = set()
+    used_place_ids: set[str] = set()
     unavailable_b = False
     for axis_index, axis in enumerate(AXES):
         district_index = axis_index if request.delegate_district else 0
         district = districts[district_index]
         pool = [place for place in fetched[district_index][0] if place.place_id not in (exclude_ids or set())]
-        candidates = candidate_courses(pool, request, district, axis, weather)
+        candidates = candidate_courses(pool, request, district, axis, weather, used_place_ids=used_place_ids)
         if not candidates:
-            candidates = candidate_courses(pool, request.model_copy(update={"budget_is_hard_cap": False, "budget_amount": None}), district, "C", weather)
+            candidates = candidate_courses(pool, request.model_copy(update={"budget_is_hard_cap": False, "budget_amount": None}), district, "C", weather, used_place_ids=used_place_ids)
             for candidate in candidates:
                 candidate.course_id = axis
                 candidate.axis_label = AXES[axis]
@@ -375,6 +424,8 @@ async def _plan(services: Services, values: dict, now: datetime, exclude_ids: se
         if selected:
             used_combinations.add(tuple(sorted(stop.place_id for stop in selected.stops)))
             courses.append(selected)
+            if not request.delegate_district:
+                used_place_ids.update(stop.place_id for stop in selected.stops)
         elif budget_relaxed:
             soft_cap = budget_soft_cap(request)
             budget_relaxed.sort(key=lambda course: (soft_cap is not None and course.cost_total_max > soft_cap, course.cost_total_max))

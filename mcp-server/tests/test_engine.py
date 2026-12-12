@@ -23,7 +23,7 @@ from mcp_server.clients.tour_api import TourAPIClient
 from mcp_server.config import Settings, load_dotenv
 from mcp_server.domain.constraints import budget_limit, budget_soft_cap, clean_multiline, concise_menu, concise_summary, estimate_walk, fits_hours, minutes, parse_fee, parse_hours, schedule_restrictions, violations
 from mcp_server.domain.districts import DISTRICTS, resolve_district, resolve_origin
-from mcp_server.domain.planner import Services, build_course, normalize_request, place_from_stop, plan_outing_async, preference_score
+from mcp_server.domain.planner import Services, build_course, candidate_courses, normalize_request, place_from_stop, plan_outing_async, preference_score
 from mcp_server.domain.reviser import revise_outing_async
 from mcp_server.domain.weather_sun import KST, classify_weather, sunset_time
 from mcp_server.models import CoursePlan, Place, WeatherInfo
@@ -140,6 +140,39 @@ async def test_scenario_1_couple_and_deterministic_reexecution(engine):
     assert {course.axis_label for course in first.courses} == {"이동 최소", "요청 활동·전시 포함", "최저 예상 비용"}
     assert len(api.queried_centers) == 1
     assert CoursePlan.model_validate(api.saved[first.course_code]) == first
+
+
+async def test_diverse_courses_repeat_and_follow_preferences(engine):
+    from mcp_server.server import compact_tool_response
+
+    services, _ = engine
+    first = await outing(services, duration_hours=4.5)
+    repeat = await outing(services, duration_hours=4.5)
+    other = await outing(services, duration_hours=4.5, preferences=["맛집", "산책"])
+    assert_valid(first)
+    assert first.courses == repeat.courses
+    assert [len(course.stops) for course in first.courses] == [3, 3, 3]
+    ids = {stop.place_id for course in first.courses for stop in course.stops}
+    assert len(ids) == 9
+    assert len(json.dumps(compact_tool_response(first), ensure_ascii=False)) < 2500
+    assert ids != {stop.place_id for course in other.courses for stop in course.stops}
+    assert {"cafe", "exhibition"} <= {stop.category for stop in first.courses[1].stops}
+    assert {"restaurant", "attraction"} <= {stop.category for stop in other.courses[1].stops}
+
+
+def test_street_penalty_and_companion_affinity():
+    district = resolve_district("성수")
+    weather = WeatherInfo(status="normal", label="보통")
+    request, _ = normalize_request({"duration_hours": 2}, NOW)
+    categories = {"거리": "attraction", "산책길": "attraction", "관광특구": "attraction", "공원": "attraction", "카페": "cafe", "식당": "restaurant", "체험": "activity"}
+    pool = [Place(place_id=name, name=name, category=category, indoor=category != "attraction", lat=district.lat, lng=district.lng) for name, category in categories.items()]
+    streets = {"거리", "산책길", "관광특구"}
+    first = candidate_courses(pool[:4], request, district, "A", weather)[0]
+    assert len(streets.intersection(stop.name for stop in first.stops)) == 1
+    couple = candidate_courses(pool, request, district, "A", weather, used_place_ids={"거리"})[0]
+    friends = candidate_courses(pool, request.model_copy(update={"companion_type": "friends"}), district, "A", weather, used_place_ids={"거리"})[0]
+    assert {stop.name for stop in couple.stops} == {"카페", "공원"}
+    assert {stop.name for stop in friends.stops} == {"식당", "체험"}
 
 
 async def test_scenario_1_friends_origin_end_cap(engine):
@@ -739,13 +772,32 @@ async def test_dinner_preference_gets_a_meal_in_dinner_window(engine):
     assert any(stop.category == "restaurant" and "17:30" <= stop.start_time <= "20:30" for course in plan.courses for stop in course.stops)
 
 
+async def test_tour_balances_food_before_detail_requests():
+    district = resolve_district("성수")
+    details = []
+    def respond(request):
+        params = request.url.params
+        rows = []
+        if request.url.path.endswith("locationBasedList2"):
+            assert params["numOfRows"] == "100"
+            if params["contentTypeId"] == "39":
+                rows = [{"contentid": str(i), "title": "식당" if i < 25 else "카페", "mapy": district.lat + i * 0.0001, "mapx": district.lng} for i in range(40)]
+        elif request.url.path.endswith("detailIntro2"):
+            details.append(int(params["contentId"]))
+        return httpx.Response(200, json={"response": {"body": {"items": {"item": rows}}}})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        places = await TourAPIClient(http, "test", TTLCache()).places(district, "2026-12-12")
+    assert sorted(details) == [*range(11), *range(25, 36)]
+    assert sum(place.category == "cafe" for place in places) == 11
+
+
 async def test_tour_detail_limit_prioritizes_nearby_places():
     district = resolve_district("성수")
-    rows = [{"contentid": str(index), "contenttypeid": "39", "title": f"식당 {index}", "mapy": str(district.lat + (0.01 if index < 16 else 0.0001)), "mapx": str(district.lng), "usetime": "10:00~22:00"} for index in range(17)]
+    rows = [{"contentid": str(index), "contenttypeid": "39", "title": f"식당 {index}", "mapy": str(district.lat + (0.01 if index < 22 else 0.0001)), "mapx": str(district.lng), "usetime": "10:00~22:00"} for index in range(23)]
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(200, json={"response": {"body": {"items": {"item": rows if request.url.params.get("contentTypeId") == "39" else []}}}}))) as http:
         places = await TourAPIClient(http, "test", TTLCache()).places(district, "2026-12-12")
-    assert len(places) == 16
-    assert "tour_16" in {place.place_id for place in places}
+    assert len(places) == 22
+    assert "tour_22" in {place.place_id for place in places}
 
 
 @pytest.mark.parametrize("hour,minute,expected", [(1, 30, "14:00"), (9, 59, "14:00"), (10, 1, "10:30"), (13, 10, "13:30")])
@@ -805,7 +857,7 @@ async def test_shopping_noise_filtered_before_detail_slice_and_concurrency_bound
         content_type = int(request.url.params["contentTypeId"])
         rows = []
         if endpoint == "locationBasedList2":
-            names = ["성수베리뉴약국", "타이틀리스트 시티투어밴", *[f"공공 소품점 {index}" for index in range(10)]]
+            names = ["성수베리뉴약국", "타이틀리스트 시티투어밴", *[f"공공 소품점 {index}" for index in range(14)]]
             rows = [{"contentid": f"{content_type}_{index}", "contenttypeid": content_type, "title": name, "mapy": district.lat, "mapx": district.lng} for index, name in enumerate(names)]
         elif endpoint == "detailIntro2":
             enriched.append(request.url.params["contentId"])
@@ -817,7 +869,7 @@ async def test_shopping_noise_filtered_before_detail_slice_and_concurrency_bound
         row = {"contentid": "noise", "title": "공공 상점", "cat3": "골프", "mapy": district.lat, "mapx": district.lng}
         assert client._normalize(row, district, 38) is None
     assert peak == {"list": 2, "detail": 3}
-    assert len([place for place in places if place.category == "shopping"]) == 8
+    assert len([place for place in places if place.category == "shopping"]) == 12
     assert all(not any(word in place.name for word in ("약국", "시티투어밴")) for place in places)
     assert all(not identity.endswith(("_0", "_1")) for identity in enriched)
     assert all(place.summary == "수공예 소품" for place in places if place.category == "shopping")
