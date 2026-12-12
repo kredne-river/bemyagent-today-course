@@ -34,6 +34,7 @@ NOW = datetime(2026, 12, 11, 13, 7, tzinfo=KST)
 class PublicAPIs:
     def __init__(self):
         self.saved = {}
+        self.overview = "공공데이터 장소 소개입니다.<br>문화와 여유를 즐겨보세요."
         self.queried_centers = set()
         self.summary_content_ids = set()
         self.kakao_calls = 0
@@ -82,7 +83,7 @@ class PublicAPIs:
             params = request.url.params
             if "detailCommon2" in path:
                 self.summary_content_ids.add(params["contentId"])
-                return httpx.Response(200, json={"response": {"header": {"resultCode": "0000"}, "body": {"items": {"item": [{"overview": "공공데이터 장소 소개입니다.<br>문화와 여유를 즐겨보세요."}]}}}})
+                return httpx.Response(200, json={"response": {"header": {"resultCode": "0000"}, "body": {"items": {"item": [{"overview": self.overview}]}}}})
             if "locationBasedList2" in path:
                 lat, lng = float(params["mapY"]), float(params["mapX"])
                 self.queried_centers.add((lat, lng))
@@ -438,6 +439,90 @@ async def test_mcp_tools_exact_contract_and_health(monkeypatch):
         for host in ("mcp-48dec8db-random.k8s.internal:8000", "10.244.0.15:8000", "untrusted.example:8000"):
             headers["Host"] = host
             assert client.post("/mcp", headers=headers, json=body).status_code == 200
+
+
+def test_compact_summary():
+    from mcp_server.server import compact_summary
+
+    assert compact_summary(None) is None
+    assert compact_summary("") is None
+    assert compact_summary("서울 여행", 5) == "서울 여행"
+    assert compact_summary("서울 여행 코스", 5) == "서울 여행…"
+    assert compact_summary("서울 여행 코스", 4) == "서울…"
+    assert compact_summary("가" * 76) == "가" * 75 + "…"
+
+
+def test_compact_weather():
+    from mcp_server.models import WeatherInfo
+    from mcp_server.server import compact_weather
+
+    weather = WeatherInfo(status="normal", label="흐림", temperature_c=0, precipitation_prob=0,
+                          precipitation_type="없음", wind_ms=0)
+    assert compact_weather(weather) == "흐림 · 0.0°C · 강수0% · 바람0.0m/s"
+    weather.precipitation_type = "비"
+    weather.adjustment_note = "실내 위주"
+    assert compact_weather(weather) == "흐림 · 0.0°C · 강수0% · 비 · 바람0.0m/s / 실내 위주"
+    for status in ("out_of_range", "fetch_failed"):
+        assert compact_weather(WeatherInfo(status=status, label="예보 없음")) == f"예보 없음 ({status})"
+
+
+@pytest.mark.parametrize("stop_count, limit", [(3, 2500), (5, 3300)])
+async def test_compact_tools_preserve_full_board(engine, monkeypatch, stop_count, limit):
+    from mcp_server.domain import planner
+    from mcp_server import server
+
+    services, api = engine
+    api.overview += " 코스 보드에 표시할 상세 소개입니다."
+    if stop_count == 5:
+        monkeypatch.setattr(planner, "STAY_RANGES", dict.fromkeys(planner.STAY_RANGES, (60, 60)))
+    plan = await outing(services, start_time=None, duration_hours=5 if stop_count == 5 else 4.5,
+                        budget_amount=200000 if stop_count == 5 else 100000)
+    monkeypatch.setattr(server, "plan_outing_async", AsyncMock(return_value=plan))
+    result = await server.plan_outing()
+    assert result == server.compact_tool_response(plan)
+    payload = json.dumps(result, ensure_ascii=False)
+    assert [course["id"] for course in result["courses"]] == ["A", "B", "C"]
+    assert all(len(course["stops"]) == stop_count for course in result["courses"])
+    assert len(payload) < limit
+    assert not {"parent_course_code", "diff", "relaxed_alternatives", "notes", "disclaimers"} & result.keys()
+    for key in ("course_code", "board_url", "edit_template_line"):
+        assert result[key] == getattr(plan, key)
+    assert result["top_pick"] == f"{plan.top_pick.course_id}안: {plan.top_pick.reason}"
+    assert result["start_time_notice"] == plan.applied_assumptions.start_time_notice
+    assert result["defaults"] == plan.applied_assumptions.defaults_applied
+    assert plan.weather.label in result["weather"]
+    assert f"발표 {plan.weather.base_time_kst} KST" in result["weather"]
+    warning = "일부 장소 조회에 실패했습니다."
+    partial = plan.model_copy(update={"disclaimers": [warning, *plan.disclaimers]})
+    assert server.compact_tool_response(partial)["notes"] == [warning]
+    for key in ("spot_overview", "image_url", "image_copyright_type", "detail_url", "kakao_directions_url",
+                "address", "hours_note", "legs", "lat", "lng", "plan_b", "cost_basis_note", "weather_fit_note",
+                "totalDistance", "totalTime", "private_marker"):
+        assert f'"{key}"' not in payload
+    assert "KAKAO_PAYLOAD_SENTINEL" not in payload
+    stored = api.saved[plan.course_code]
+    assert stored == plan.model_dump(mode="json")
+    for course, full in zip(result["courses"], stored["courses"], strict=True):
+        assert full["legs"]
+        for stop, original in zip(course["stops"], full["stops"], strict=True):
+            assert original["spot_overview"] and original["image_url"]
+            assert original["lat"] and original["lng"] and original["plan_b"]["address"]
+            assert stop.endswith(f" [플랜B: {original['plan_b']['name']}]")
+            assert server.compact_summary(original["spot_summary"], 55) in stop
+
+
+async def test_compact_revision_preserves_full_board(engine, monkeypatch):
+    from mcp_server import server
+
+    services, api = engine
+    plan = await outing(services)
+    revised = await revise_outing_async(plan.course_code, mode="modify_request", duration_hours=3, services=services, now=NOW)
+    monkeypatch.setattr(server, "revise_outing_async", AsyncMock(return_value=revised))
+    updated = await server.revise_outing(plan.course_code, mode="modify_request", duration_hours=3)
+    assert updated == server.compact_tool_response(revised)
+    assert updated["parent_course_code"] == plan.course_code
+    assert updated["diff"] == revised.diff_summary.model_dump(mode="json", exclude_none=True)
+    assert api.saved[revised.course_code] == revised.model_dump(mode="json")
 
 
 def test_source_files_have_zero_comments_or_docstrings():
